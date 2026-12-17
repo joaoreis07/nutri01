@@ -90,7 +90,7 @@ export default function AdminPanel() {
   const [logged, setLogged] = useState<boolean | null>(null);
 
   useEffect(() => {
-    checkLoggedIn().then(setLogged);
+    checkLoggedIn().then(setLogged).catch(() => setLogged(false));
   }, []);
 
   if (logged === null) {
@@ -102,7 +102,7 @@ export default function AdminPanel() {
   }
 
   return logged ? (
-    <Dashboard onLogout={async () => { await logout(); setLogged(false); }} />
+    <Dashboard onLogout={async () => { try { await logout(); } finally { setLogged(false); } }} />
   ) : (
     <LoginScreen onLogin={() => setLogged(true)} />
   );
@@ -114,7 +114,7 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
   const [user, setUser] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -124,8 +124,10 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
       if (await login(user, password)) {
         onLogin();
       } else {
-        setError(true);
+        setError('E-mail ou senha incorretos.');
       }
+    } catch {
+      setError('Não foi possível validar o acesso. Verifique a conexão e tente novamente.');
     } finally {
       setSubmitting(false);
     }
@@ -159,7 +161,7 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
                 <input
                   type="email"
                   value={user}
-                  onChange={(e) => { setUser(e.target.value); setError(false); }}
+                  onChange={(e) => { setUser(e.target.value); setError(null); }}
                   placeholder="Seu e-mail"
                   className={`${inputClass} w-full`}
                   autoFocus
@@ -172,7 +174,7 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
                   <input
                     type={showPassword ? 'text' : 'password'}
                     value={password}
-                    onChange={(e) => { setPassword(e.target.value); setError(false); }}
+                    onChange={(e) => { setPassword(e.target.value); setError(null); }}
                     placeholder="Sua senha"
                     className={`${inputClass} w-full pr-12`}
                     autoComplete="current-password"
@@ -189,7 +191,7 @@ function LoginScreen({ onLogin }: { onLogin: () => void }) {
               </div>
               {error && (
                 <p className="text-sm text-destructive font-medium">
-                  E-mail ou senha incorretos.
+                  {error}
                 </p>
               )}
               <Button type="submit" className="w-full" size="lg" disabled={submitting}>

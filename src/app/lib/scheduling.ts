@@ -1,18 +1,11 @@
-// Camada de dados do sistema de agendamento.
-//
-// Funciona em dois modos:
-// - Supabase configurado (src/app/lib/supabaseConfig.ts): dados online,
-//   compartilhados entre todos os dispositivos.
-// - Sem Supabase: fallback no localStorage do navegador (modo demonstração).
-//
-// O login do painel admin é sempre fixo no código (não usa Supabase Auth).
+// Camada de dados do sistema de agendamento. O navegador acessa somente a
+// API same-origin; segredos e conexão PostgreSQL permanecem nas Functions.
 
 import {
   BookingLocationId,
   isSiteBookingLocation,
   SITE_BOOKING_REJECTED_ERROR,
 } from './booking-locations';
-import { supabase, isSupabaseConfigured } from './supabaseClient';
 
 export interface Appointment {
   id: string;
@@ -69,18 +62,6 @@ export interface ScheduleData {
   config: ScheduleConfig;
   booked: BookedSlot[];
 }
-
-/** true quando o banco de dados online está em uso */
-export const usingSupabase = isSupabaseConfigured;
-
-const CONFIG_KEY = 'nara_schedule_config';
-const APPOINTMENTS_KEY = 'nara_appointments';
-const SESSION_KEY = 'nara_admin_session';
-
-// Credenciais fixas do painel admin (independente do Supabase Auth).
-// O Supabase, quando configurado, guarda só os dados — não o login.
-const ADMIN_EMAIL = 'naraorossetto@gmail.com';
-const ADMIN_PASSWORD = '#/admin';
 
 const DEFAULT_SERVICES: Service[] = [
   { id: 'consulta', name: 'Consulta nutricional com retorno', price: 250 },
@@ -141,7 +122,28 @@ export function formatPriceBR(price: number): string {
 }
 
 function todayStr(): string {
-  return toDateStr(new Date());
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function dateTimeInSaoPaulo(date: string, time: string): Date {
+  const [year, month, day] = date.split('-').map(Number);
+  const [hour, minute] = time.split(':').map(Number);
+  const target = Date.UTC(year, month - 1, day, hour, minute);
+  let guess = target;
+  for (let i = 0; i < 3; i += 1) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date(guess));
+    const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+    const displayed = Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day), Number(values.hour), Number(values.minute), Number(values.second));
+    guess += target - displayed;
+  }
+  return new Date(guess);
 }
 
 function normalizeTime(t: unknown): string {
@@ -206,75 +208,35 @@ function normalizeConfig(parsed: any): ScheduleConfig {
   };
 }
 
-// ---------- Persistência local (modo demonstração) ----------
-
-function localLoadConfig(): ScheduleConfig {
-  try {
-    const raw = localStorage.getItem(CONFIG_KEY);
-    return raw ? normalizeConfig(JSON.parse(raw)) : { ...DEFAULT_CONFIG };
-  } catch {
-    return { ...DEFAULT_CONFIG };
+async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    ...init,
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...init.headers },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(body.error || 'Não foi possível concluir a solicitação.') as Error & { status?: number };
+    error.status = response.status;
+    throw error;
   }
-}
-
-function localSaveConfig(config: ScheduleConfig): void {
-  localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
-}
-
-function localLoadAppointments(): Appointment[] {
-  try {
-    const raw = localStorage.getItem(APPOINTMENTS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function localSaveAppointments(appointments: Appointment[]): void {
-  localStorage.setItem(APPOINTMENTS_KEY, JSON.stringify(appointments));
+  return body as T;
 }
 
 // ---------- Carregamento de dados ----------
 
 export async function fetchConfig(): Promise<ScheduleConfig> {
-  if (!supabase) return localLoadConfig();
-  const { data, error } = await supabase
-    .from('site_config')
-    .select('data')
-    .eq('id', 1)
-    .single();
-  if (error || !data) {
-    throw new Error(error?.message ?? 'Não foi possível carregar a configuração da agenda.');
-  }
-  return normalizeConfig(data.data);
+  const result = await apiRequest<{ config: ScheduleConfig }>('/admin/config');
+  return normalizeConfig(result.config);
 }
 
 async function saveConfigData(config: ScheduleConfig): Promise<void> {
-  if (!supabase) {
-    localSaveConfig(config);
-    return;
-  }
-  const { error } = await supabase.from('site_config').update({ data: config }).eq('id', 1);
-  if (error) throw new Error(error.message);
+  await apiRequest('/admin/config', { method: 'PUT', body: JSON.stringify(config) });
 }
 
 /** Dados públicos: configuração + horários já ocupados (sem dados pessoais). */
 export async function fetchPublicData(): Promise<ScheduleData> {
-  const config = await fetchConfig();
-  let booked: BookedSlot[];
-  if (!supabase) {
-    booked = localLoadAppointments().map((a) => ({ date: a.date, time: a.time }));
-  } else {
-    const { data, error } = await supabase.rpc('get_booked_slots');
-    if (error) throw new Error(error.message);
-    booked = (data ?? []).map((r: any) => ({
-      date: String(r.slot_date),
-      time: normalizeTime(r.slot_time),
-    }));
-  }
-  return { config, booked };
+  return apiRequest<ScheduleData>('/public/schedule');
 }
 
 // ---------- Disponibilidade (cálculos puros, sem rede) ----------
@@ -302,15 +264,13 @@ export function getAvailableTimes(data: ScheduleData, dateStr: string): string[]
     config.reservedSlots.filter((r) => r.date === dateStr).map((r) => r.time)
   );
 
-  // Momento mais cedo permitido para agendar (agora + antecedência mínima)
-  const earliest = new Date(Date.now() + config.minAdvanceHours * 60 * 60 * 1000);
+  // Usa America/Sao_Paulo de forma consistente com o servidor.
+  const earliest = Date.now() + config.minAdvanceHours * 60 * 60 * 1000;
 
   const slots = getTimeSlotsForDate(config, dateStr).filter((t) => {
     if (taken.has(t) || reserved.has(t)) return false;
-    const [h, m] = t.split(':').map(Number);
-    const slotDateTime = parseDateStr(dateStr);
-    slotDateTime.setHours(h, m, 0, 0);
-    return slotDateTime > earliest;
+    const slotDateTime = dateTimeInSaoPaulo(dateStr, t);
+    return slotDateTime.getTime() > earliest;
   });
 
   return slots.sort();
@@ -342,93 +302,33 @@ export async function bookAppointment(input: {
     return { success: false, error: SITE_BOOKING_REJECTED_ERROR };
   }
 
-  // Revalida disponibilidade no momento da confirmação
+  // Validação local melhora a resposta visual; o servidor sempre revalida.
   const data = await fetchPublicData();
   if (!getAvailableTimes(data, input.date).includes(input.time)) {
     return { success: false, error: SLOT_TAKEN_ERROR };
   }
 
-  if (!supabase) {
-    const appointments = localLoadAppointments();
-    appointments.push({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      name: input.name.trim(),
-      whatsapp: input.whatsapp.trim(),
-      email: input.email.trim(),
-      birthDate: input.birthDate,
-      objective: input.objective.trim(),
-      service: input.service,
-      price: input.price,
-      date: input.date,
-      time: input.time,
-      createdAt: new Date().toISOString(),
+  try {
+    const result = await apiRequest<{ success: true; id: string; notificationToken: string }>('/public/appointments', {
+      method: 'POST',
+      body: JSON.stringify(input),
     });
-    localSaveAppointments(appointments);
+    if (result.id && result.notificationToken) notifyNutritionist(result.id, result.notificationToken);
     return { success: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Não foi possível agendar. Tente novamente.';
+    return { success: false, error: message };
   }
-
-  const row = {
-    name: input.name.trim(),
-    whatsapp: input.whatsapp.trim(),
-    email: input.email.trim(),
-    birth_date: input.birthDate,
-    objective: input.objective.trim(),
-    service: input.service,
-    price: input.price,
-    date: input.date,
-    time: input.time,
-  };
-  let insertedId: string | null = null;
-  const firstInsert = await supabase.from('appointments').insert(row).select('id').maybeSingle();
-  let error = firstInsert.error;
-  insertedId = firstInsert.data?.id ? String(firstInsert.data.id) : null;
-
-  // Coluna nova ainda não criada: grava a data no objetivo, sem perder o agendamento.
-  if (error && isMissingBirthDateColumn(error)) {
-    const [year, month, day] = input.birthDate.split('-');
-    const fallback = await supabase
-      .from('appointments')
-      .insert({
-        name: row.name,
-        whatsapp: row.whatsapp,
-        email: row.email,
-        objective: `Nascimento: ${day}/${month}/${year} | ${row.objective}`,
-        service: row.service,
-        price: row.price,
-        date: row.date,
-        time: row.time,
-      })
-      .select('id')
-      .maybeSingle();
-    error = fallback.error;
-    insertedId = fallback.data?.id ? String(fallback.data.id) : null;
-  }
-
-  if (error) {
-    // 23505 = violação de chave única (duas pessoas tentaram o mesmo horário)
-    if (error.code === '23505') return { success: false, error: SLOT_TAKEN_ERROR };
-    return { success: false, error: 'Não foi possível agendar. Tente novamente.' };
-  }
-
-  if (insertedId) notifyNutritionist(insertedId);
-  return { success: true };
 }
 
 /** Avisa a nutricionista por e-mail. Falha aqui não desfaz o agendamento. */
-function notifyNutritionist(appointmentId: string): void {
-  const base = import.meta.env.BASE_URL || '/';
-  const url = `${base.endsWith('/') ? base : `${base}/`}api/notify-booking`;
-  void fetch(url, {
+function notifyNutritionist(appointmentId: string, notificationToken: string): void {
+  void fetch('/api/notify-booking', {
     method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-    body: JSON.stringify({ id: appointmentId }),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: appointmentId, token: notificationToken }),
     keepalive: true,
   }).catch(() => undefined);
-}
-
-function isMissingBirthDateColumn(error: { code?: string; message?: string }): boolean {
-  const message = error.message ?? '';
-  return error.code === 'PGRST204' || error.code === '42703' || /birth_date/i.test(message);
 }
 
 /** Lê a data de nascimento sem alterar o texto dos agendamentos antigos. */
@@ -450,16 +350,8 @@ function readBirthDate(
 
 /** Lista completa de agendamentos (somente painel admin). */
 export async function fetchAppointments(): Promise<Appointment[]> {
-  if (!supabase) return localLoadAppointments();
-  const { data, error } = await supabase
-    .from('appointments')
-    .select('*')
-    .order('date', { ascending: true })
-    .order('time', { ascending: true });
-  if (error || !data) {
-    throw new Error(error?.message ?? 'Não foi possível carregar os agendamentos.');
-  }
-  return data.map((r: any) => ({
+  const { appointments } = await apiRequest<{ appointments: any[] }>('/admin/appointments');
+  return appointments.map((r: any) => ({
     id: String(r.id),
     name: r.name,
     whatsapp: r.whatsapp,
@@ -474,12 +366,7 @@ export async function fetchAppointments(): Promise<Appointment[]> {
 }
 
 export async function cancelAppointment(id: string): Promise<void> {
-  if (!supabase) {
-    localSaveAppointments(localLoadAppointments().filter((a) => a.id !== id));
-    return;
-  }
-  const { error } = await supabase.from('appointments').delete().eq('id', id);
-  if (error) throw new Error(error.message);
+  await apiRequest(`/admin/appointments/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 // ---------- Mutações de configuração (admin) ----------
@@ -613,16 +500,25 @@ export function removeService(id: string): Promise<ScheduleConfig> {
 // Login fixo no front (não usa Supabase Auth). O Supabase só persiste dados.
 
 export async function login(user: string, password: string): Promise<boolean> {
-  const ok =
-    user.trim().toLowerCase() === ADMIN_EMAIL.toLowerCase() && password === ADMIN_PASSWORD;
-  if (ok) sessionStorage.setItem(SESSION_KEY, 'ok');
-  return ok;
+  try {
+    await apiRequest('/admin/session', { method: 'POST', body: JSON.stringify({ email: user, password }) });
+    return true;
+  } catch (error) {
+    if ((error as Error & { status?: number }).status === 401) return false;
+    throw error;
+  }
 }
 
 export async function logout(): Promise<void> {
-  sessionStorage.removeItem(SESSION_KEY);
+  await apiRequest('/admin/session', { method: 'DELETE' });
 }
 
 export async function checkLoggedIn(): Promise<boolean> {
-  return sessionStorage.getItem(SESSION_KEY) === 'ok';
+  try {
+    await apiRequest('/admin/session');
+    return true;
+  } catch (error) {
+    if ((error as Error & { status?: number }).status === 401) return false;
+    throw error;
+  }
 }
