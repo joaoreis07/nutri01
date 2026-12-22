@@ -2,7 +2,6 @@ import { query } from './_shared/db.js';
 import { json, parseBody } from './_shared/http.js';
 import { verifyBookingNotification } from './_shared/security.js';
 
-const NOTIFY_EMAIL = 'naraorossetto@gmail.com';
 const RESEND_FROM = process.env.RESEND_FROM || 'Agenda Nara Rossetto <onboarding@resend.dev>';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -38,7 +37,7 @@ export const handler = async (event) => {
     const response = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: RESEND_FROM, to: [NOTIFY_EMAIL], ...message }),
+      body: JSON.stringify({ from: RESEND_FROM, to: [process.env.ADMIN_EMAIL], ...message }),
       signal: AbortSignal.timeout(8_000),
     });
     if (response.ok) {
